@@ -1,0 +1,1352 @@
+# MediaOS - single stack (one compose file)
+#
+#   docker compose -p mediaos -f docker-compose.yml up -d
+#   docker compose -p mediaos -f docker-compose.yml down
+#   docker compose -p mediaos -f docker-compose.yml pull
+#
+# Exposure: only Jellyfin (8096) and Seerr (5055) listen on the LAN (LAN_BIND). Every admin UI
+# listens on 127.0.0.1 only (ADMIN_BIND) - see README > Security.
+#
+# Always use "-p mediaos". One project, one network ("mediaos").
+#
+# EVERYTHING RUNS INSIDE THE VPN. Gluetun = ProtonVPN tunnel (WireGuard + port forwarding); every app
+# below shares its network namespace (network_mode: service:gluetun), so the ISP sees one encrypted
+# ProtonVPN connection and nothing else from these containers: metadata lookups, indexers, debrid,
+# YouTube, subtitles, Jellyfin / Seerr / *arr traffic. Containers reach each other by name (the
+# aliases on gluetun) and the published host ports are the same as before. Kill switch: if the tunnel
+# drops, they have no internet at all. Gluetun restarts recreate the whole group (depends_on restart: true).
+# Outside the tunnel on purpose: Gluetun itself, socket-proxy (no internet), Dockhand (local Docker UI)
+# and AdGuard Home (Windows DNS has to work while the tunnel is down; its upstreams are DNS-over-HTTPS),
+# plus Jellystat + its Postgres (LAN-only, talk to Jellyfin on this PC) - see the notes on those services.
+#
+# Ports inside the shared namespace must be unique. In use: 8000 Gluetun control, 8080 qBittorrent,
+# 6500 RDT-Client, 9696 Prowlarr, 8191 FlareSolverr, 6767 Bazarr, 8090 Mylar3, 8096 Jellyfin, 5055 Seerr,
+# 8989 Sonarr, 7878 Radarr, 8686 Lidarr, 8789 Chaptarr, 11011 Cleanuparr, 7476 qui, 6246 Maintainerr
+# (API 3101), 8655 Deduparr, 7575 Homarr (+3000/3001 internal), 3200 AIOStreams, 6262 HolyArrs,
+# 2323 Hound (+5432), 8181 Crate, 38274 MusicGrabber, 8945 Pinchflat, 8946/8947 Tube Archivist (+6379, 9200), 8100 Posterizarr,
+# 7777 MediaStorm (+5433 for its Postgres: Hound's Postgres already owns 5432 in this shared namespace).
+# "address already in use" in a container's log = a clash: change that app's port env, not Gluetun's.
+
+# Docker keeps container logs forever by default - cap them (3 x 10 MB per container).
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  jellyfin:
+    image: jellyfin/jellyfin:12
+    container_name: Jellyfin
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - JELLYFIN_PublishedServerUrl=${JELLYFIN_URL}
+    volumes:
+      - ${JELLYFIN_CONFIG_PATH}:/config
+      - ${JELLYFIN_CACHE_PATH}:/cache
+      - ${MOVIES_PATH}:/data/movies
+      - ${TV_PATH}:/data/tvshows
+      - ${MUSIC_PATH}:/data/music
+      - ${BOOKS_PATH}:/data/books
+      - ${AUDIOBOOKS_PATH}:/data/audiobooks
+      - ${PODCASTS_PATH}:/data/podcasts
+      - ${COMICS_PATH}:/data/comics
+      - ${YOUTUBE_PATH}:/data/youtube
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8096/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: Seerr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+    volumes:
+      - ${SSD_ROOT}/seerr:/app/config
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:5055/api/v1/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:develop
+    container_name: Sonarr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    volumes:
+      - ${SSD_ROOT}/sonarr:/config
+      # Shared /data mount so hardlink-on-import works (see docker-init).
+      - ${MEDIA_ROOT}:/data
+      - ${DOWNLOADS_PATH}:/data/downloads
+      - ./docker-init/sonarr-symlinks.sh:/custom-cont-init.d/10-symlinks.sh:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8989/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:develop
+    container_name: Radarr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    volumes:
+      - ${SSD_ROOT}/radarr:/config
+      - ${MEDIA_ROOT}:/data
+      - ${DOWNLOADS_PATH}:/data/downloads
+      - ./docker-init/radarr-symlinks.sh:/custom-cont-init.d/10-symlinks.sh:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7878/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  lidarr:
+    image: lscr.io/linuxserver/lidarr:latest
+    container_name: Lidarr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    volumes:
+      - ${SSD_ROOT}/lidarr:/config
+      - ${MEDIA_ROOT}:/data
+      - ${DOWNLOADS_PATH}:/data/downloads
+      - ./docker-init/lidarr-symlinks.sh:/custom-cont-init.d/10-symlinks.sh:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8686/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Books + audiobooks (Readarr's successor - Readarr was retired in 2025).
+  # One instance manages both. Pinned tag on purpose: Chaptarr is beta and
+  # moves fast, so 'latest' could jump several versions on a pull.
+  # In Chaptarr set root folders to /data/Books and /data/Audiobooks, and add a
+  # Remote Path Mapping: host gluetun, remote /downloads/ -> local /data/Downloads/
+  chaptarr:
+    image: chaptarr/chaptarr:0.9.965
+    container_name: Chaptarr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    healthcheck:   # the image documents none - any HTTP answer counts; curl, then bash /dev/tcp, then wget, whichever the image has
+      test: ["CMD-SHELL", "curl -s -o /dev/null --max-time 5 http://localhost:8789/ || bash -c 'exec 3<>/dev/tcp/127.0.0.1/8789' || wget -q --spider -T 5 http://localhost:8789/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - UMASK=002
+    volumes:
+      - ${SSD_ROOT}/chaptarr:/config
+      # One shared /data mount so hardlink-on-import works.
+      - ${MEDIA_ROOT}:/data
+      - ${DOWNLOADS_PATH}:/data/downloads
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Comics.
+  mylar3:
+    image: lscr.io/linuxserver/mylar3:latest
+    container_name: Mylar3
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    volumes:
+      - ${SSD_ROOT}/mylar3:/config
+      - ${MEDIA_ROOT}:/data
+      - ./docker-init/mylar3-symlinks.sh:/custom-cont-init.d/10-symlinks.sh:ro
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8090/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: Prowlarr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    volumes:
+      - ${SSD_ROOT}/prowlarr:/config
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9696/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    restart: unless-stopped
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:latest
+    container_name: Bazarr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    volumes:
+      - ${SSD_ROOT}/bazarr:/config
+      - ${MOVIES_PATH}:/movies
+      - ${TV_PATH}:/tv
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6767/"]   # /api/system/health needs an API key -> always "unhealthy"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    restart: unless-stopped
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: FlareSolverr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8191/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    environment:
+      - TZ=${TZ}
+      - LOG_LEVEL=info
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+
+  # ProtonVPN tunnel (WireGuard) - qBittorrent and RDT-Client share this network namespace.
+  # Key from .env (PROTONVPN_WG_KEY, from a Proton WireGuard config made with NAT-PMP / port
+  # forwarding ticked); scripts\ProtonVPN_Setup.ps1 saves it. PORT_FORWARD_ONLY picks only servers that
+  # can forward a port; the UP command hands the forwarded port to qBittorrent (needs qBittorrent's
+  # 'Bypass authentication for clients on localhost' - ProtonVPN_Setup.ps1 turns that on).
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.3   # pinned: 3.41+ is needed for container-name DNS from inside the tunnel; bump on purpose, not on "latest"
+    container_name: Gluetun
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - TZ=${TZ}
+      - VPN_SERVICE_PROVIDER=protonvpn
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${PROTONVPN_WG_KEY}
+      - SERVER_COUNTRIES=${PROTONVPN_COUNTRY:-United States}
+      - VPN_PORT_FORWARDING=on
+      - PORT_FORWARD_ONLY=on
+      - VPN_PORT_FORWARDING_UP_COMMAND=/bin/sh -c 'wget -O- --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences 2>&1'
+      - VPN_PORT_FORWARDING_DOWN_COMMAND=/bin/sh -c 'wget -O- --retry-connrefused --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\"}" http://127.0.0.1:8080/api/v2/app/setPreferences 2>&1'
+      # Homarr VPN widget auth - ProtonVPN_Setup.ps1 writes the toml
+      - HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH=/gluetun/auth/config.toml
+      # Jellyfin + Seerr run inside the tunnel but must stay reachable from TVs / phones on the LAN.
+      - FIREWALL_INPUT_PORTS=8096,5055,7777,13380
+      - FIREWALL_OUTBOUND_SUBNETS=${LAN_SUBNET:-192.168.0.0/16}
+    ports:
+      - "${ADMIN_BIND:-127.0.0.1}:8080:8080"
+      # RDT-Client shares this network namespace; its UI is published here.
+      - "${ADMIN_BIND:-127.0.0.1}:6500:6500"
+      # Prowlarr, FlareSolverr, Bazarr and Mylar3 also share this namespace; their UIs are published here.
+      - "${ADMIN_BIND:-127.0.0.1}:9696:9696"
+      - "127.0.0.1:8191:8191"   # FlareSolverr has no login: localhost only
+      - "${ADMIN_BIND:-127.0.0.1}:6767:6767"
+      - "${ADMIN_BIND:-127.0.0.1}:8090:8090"
+      # Everything below also shares this namespace (the whole stack runs inside the VPN); same host ports as before.
+      - "${LAN_BIND:-0.0.0.0}:8096:8096"   # jellyfin
+      - "${LAN_BIND:-0.0.0.0}:5055:5055"   # seerr
+      - "${ADMIN_BIND:-127.0.0.1}:8989:8989"   # sonarr
+      - "${ADMIN_BIND:-127.0.0.1}:7878:7878"   # radarr
+      - "${ADMIN_BIND:-127.0.0.1}:8686:8686"   # lidarr
+      - "${ADMIN_BIND:-127.0.0.1}:8789:8789"   # chaptarr
+      - "${ADMIN_BIND:-127.0.0.1}:11011:11011"   # cleanuparr
+      - "${ADMIN_BIND:-127.0.0.1}:7476:7476"   # qui
+      - "${ADMIN_BIND:-127.0.0.1}:6246:6246"   # maintainerr
+      - "${ADMIN_BIND:-127.0.0.1}:8655:8655"   # deduparr
+      - "${ADMIN_BIND:-127.0.0.1}:7575:7575"   # homarr
+      - "${ADMIN_BIND:-127.0.0.1}:3200:3200"   # aiostreams
+      - "${ADMIN_BIND:-127.0.0.1}:6262:6262"   # holyarrs
+      - "${ADMIN_BIND:-127.0.0.1}:2323:2323"   # hound
+      - "${MEDIASTORM_BIND:-${ADMIN_BIND:-127.0.0.1}}:7777:7777"   # mediastorm (apps on the LAN need MEDIASTORM_BIND=0.0.0.0)
+      - "${CRATE_BIND:-${ADMIN_BIND:-127.0.0.1}}:8180:8181"   # crate
+      - "${ADMIN_BIND:-127.0.0.1}:38274:38274"   # musicgrabber
+      - "${ADMIN_BIND:-127.0.0.1}:8945:8945"   # pinchflat
+      - "${ADMIN_BIND:-127.0.0.1}:8946:8946"   # tubearchivist
+      - "${ADMIN_BIND:-127.0.0.1}:8100:8100"   # posterizarr
+      - "${ABS_BIND:-${ADMIN_BIND:-127.0.0.1}}:13380:13380"   # audiobookshelf (phone apps on the LAN need ABS_BIND=0.0.0.0)
+      - "${ADMIN_BIND:-127.0.0.1}:3011:3011"   # uptime kuma
+    volumes:
+      - ${SSD_ROOT}/gluetun:/gluetun
+    # Aliases keep the old names working: http://prowlarr:9696, http://flaresolverr:8191,
+    # http://bazarr:6767, http://mylar3:8090 all resolve to this container, so no app needs re-pointing.
+    networks:
+      mediaos:
+        aliases:
+          - prowlarr
+          - flaresolverr
+          - bazarr
+          - mylar3
+          - jellyfin
+          - seerr
+          - sonarr
+          - radarr
+          - lidarr
+          - chaptarr
+          - cleanuparr
+          - qui
+          - maintainerr
+          - deduparr
+          - homarr
+          - aiostreams
+          - holyarrs
+          - hound-postgres
+          - hound
+          - mediastorm
+          - mediastorm-postgres
+          - crate
+          - musicgrabber
+          - pinchflat
+          - tubearchivist
+          - ta-redis
+          - ta-es
+          - posterizarr
+          - audiobookshelf
+          - uptime-kuma
+    # Built-in check (does NOT need the control-server API key, unlike a
+    # /v1/publicip/ip curl which stays "unhealthy" forever).
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: QBittorrent
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    # All traffic goes through Gluetun (ports are published on gluetun above).
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    volumes:
+      - ${SSD_ROOT}/qbittorrent:/config
+      - ${MEDIA_ROOT}:/data
+      - ./docker-init/qbittorrent-symlinks.sh:/custom-cont-init.d/10-symlinks.sh:ro
+    # No ports: section — published via Gluetun.
+    # Healthcheck runs inside the shared network namespace.
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  # Debrid downloader (TorBox: Settings > Provider = TorBox, paste the API key from torbox.app/settings).
+  # Shares Gluetun's network, so its UI is published on gluetun (6500).
+  # Settings > Download path = /data/Downloads (same path Sonarr/Radarr see, so no
+  # Remote Path Mapping is needed). /data/downloads is mounted too for the image default.
+  rdtclient:
+    image: rogerfar/rdtclient:latest
+    container_name: rdtclient
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    volumes:
+      - ${RDT_CLIENT_CONFIG_PATH}:/data/db
+      - ${DOWNLOADS_PATH}:/data/Downloads
+      - ${DOWNLOADS_PATH}:/data/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:6500/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  # Queue janitor for Sonarr/Radarr/Lidarr + qBittorrent: strikes and removes stalled,
+  # metadata-stuck, slow, failed-import and malware downloads, then re-searches.
+  # Setup in its UI: *arr URLs http://sonarr:8989 etc., qBit URL http://gluetun:8080.
+  cleanuparr:
+    image: ghcr.io/cleanuparr/cleanuparr:latest
+    container_name: Cleanuparr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    healthcheck:   # official check from the Cleanuparr docs (PORT=11011 below)
+      test: ["CMD", "curl", "-f", "http://localhost:11011/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - PORT=11011
+    volumes:
+      - ${SSD_ROOT}/cleanuparr:/config
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      sonarr:
+        condition: service_healthy
+      radarr:
+        condition: service_healthy
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # qui (github.com/autobrr/qui) - fast qBittorrent WebUI: multi-instance, cross-seed, automations,
+  # backups, and a proxy for the *arrs. Runs inside the tunnel namespace like the rest, so it reaches
+  # qBittorrent at http://gluetun:8080 (qBit's port lives on gluetun).
+  # /data is the SAME mount qBittorrent uses, so qui's Local Filesystem Access features
+  # (hardlinks, orphan scan, automations) see identical paths. First run: open
+  # http://localhost:7476, create the account, Add Instance = http://gluetun:8080 + QBIT_USERNAME/PASSWORD.
+  qui:
+    image: ghcr.io/autobrr/qui:latest
+    container_name: qui
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:7476/api/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - QUI__HOST=0.0.0.0
+      - QUI__PORT=7476
+    volumes:
+      - ${SSD_ROOT}/qui:/config
+      - ${MEDIA_ROOT}:/data
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Maintainerr (github.com/Maintainerr/Maintainerr) - rule-based library cleanup: builds rules from
+  # Jellyfin / Seerr / Radarr / Sonarr data, puts matches in a collection, deletes after N days.
+  # Data dir /opt/data, port 6246, healthcheck script and 1000:1000 default are from its own README.
+  # Setup everything connects it (Jellyfin http://jellyfin:8096, Seerr http://seerr:5055,
+  # Radarr http://radarr:7878, Sonarr http://sonarr:8989 (use the API keys from .env).
+  maintainerr:
+    image: ghcr.io/maintainerr/maintainerr:latest
+    container_name: maintainerr
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *logging
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - API_PORT=3101   # default 3001 collides with Homarr's websocket inside the shared namespace
+    volumes:
+      - ${SSD_ROOT}/maintainerr:/opt/data
+    healthcheck:
+      test: ["CMD", "/opt/app/healthcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Homarr (github.com/homarr-labs/homarr) - dashboard with drag-and-drop boards and built-in
+  # integrations (Jellyfin, Seerr, *arrs, qBittorrent...). The only dashboard in the stack. SECRET_ENCRYPTION_KEY encrypts the integration credentials you save in Homarr -
+  # keep it, losing it means re-entering them. First run: open http://localhost:7575 and create the
+  # admin account, then add integrations with the container URLs (http://sonarr:8989,
+  # http://gluetun:8080 for qBittorrent, ...) and the API keys from .env. Docker access goes through
+  # socket-proxy (read-only container list), never the raw socket.
+  homarr:
+    image: ghcr.io/homarr-labs/homarr:latest
+    container_name: homarr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:7575 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    environment:
+      - TZ=${TZ}
+      - SECRET_ENCRYPTION_KEY=${HOMARR_SECRET_KEY}
+      - DOCKER_HOSTNAMES=socket-proxy
+      - DOCKER_PORTS=2375
+    volumes:
+      - ${SSD_ROOT}/homarr:/appdata
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  dockhand:
+    image: fnsys/dockhand:latest
+    container_name: dockhand
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    ports:
+      - "127.0.0.1:3080:3000"   # Dockhand has the Docker socket = root on this PC: localhost only
+    volumes:
+      - ${SSD_ROOT}/dockhand:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - mediaos
+    restart: unless-stopped
+
+  # Deduparr (github.com/deduparr-dev/deduparr) - finds duplicate movies / episodes in Jellyfin (or Plex),
+  # scores them by quality, and removes the losers through qBittorrent, Radarr/Sonarr and the disk.
+  # DELETES FILES: it starts in dry-run mode - leave that on until you have looked at a scan, and turn on
+  # the Recycling Bin in Radarr / Sonarr (Settings > Media Management) first.
+  # First run: http://localhost:8655/setup (scripts\link_deduparr.ps1 prints every value to paste).
+  # URLs inside the stack: Jellyfin http://jellyfin:8096, Radarr http://radarr:7878,
+  # Sonarr http://sonarr:8989, qBittorrent http://gluetun:8080 (keys from .env).
+  deduparr:
+    image: ghcr.io/deduparr-dev/deduparr:latest
+    container_name: Deduparr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - DATABASE_TYPE=sqlite
+      - ENABLE_SCHEDULED_SCANS=false
+    volumes:
+      - ${SSD_ROOT}/deduparr/config:/config
+      - ${SSD_ROOT}/deduparr/data:/app/data
+      # Mounted at the paths JELLYFIN reports (Deduparr looks for each file at exactly that path).
+      # Radarr / Sonarr see /data/Movies and /data/TV Shows, so add the two path mappings
+      # shown by scripts\link_deduparr.ps1 in Deduparr > Settings > Radarr / Sonarr.
+      - ${MOVIES_PATH}:/data/movies
+      - ${TV_PATH}:/data/tvshows
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      sonarr:
+        condition: service_healthy
+      radarr:
+        condition: service_healthy
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # ---- Privacy / hardening additions ------------------------------------------------------
+  # Docker socket proxy: Homarr only gets a read-only list of containers. The raw socket
+  # (= root on this PC) is no longer mounted in either of them. Not published on any port.
+  socket-proxy:
+    image: lscr.io/linuxserver/socket-proxy:latest
+    container_name: socket-proxy
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - CONTAINERS=1
+      - IMAGES=1
+      - INFO=1
+      - NETWORKS=1
+      - POST=0
+      - VOLUMES=0
+      - SERVICES=0
+      - TASKS=0
+      - SWARM=0
+      - SECRETS=0
+      - EXEC=0
+      - BUILD=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    tmpfs:
+      - /run
+    networks:
+      - mediaos
+    restart: unless-stopped
+
+  # AdGuard Home: encrypted DNS (DoH to Quad9 + Cloudflare) + tracker/malware blocking for this PC
+  # and, if DNS_BIND=0.0.0.0, for TVs / phones on the LAN. Point Windows DNS at 127.0.0.1 and your ISP
+  # no longer sees the domain lookups of the apps that are NOT inside the VPN tunnel.
+  # First run: scripts\setup_privacy.ps1 (creates the admin login from STACK_USERNAME / STACK_PASSWORD,
+  # sets the upstreams). UI: http://localhost:3001. Its own "dns:" below stops a DNS loop when Windows
+  # DNS points at this container.
+  adguard:
+    image: adguard/adguardhome:latest
+    container_name: AdGuardHome
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    logging: *logging
+    command: ["--no-check-update", "-c", "/opt/adguardhome/conf/AdGuardHome.yaml", "-w", "/opt/adguardhome/work", "--port", "3001"]
+    dns:
+      - 9.9.9.9
+      - 1.1.1.1
+    environment:
+      - TZ=${TZ}
+    ports:
+      - "${DNS_BIND:-127.0.0.1}:53:53/tcp"
+      - "${DNS_BIND:-127.0.0.1}:53:53/udp"
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - ${SSD_ROOT}/adguard/work:/opt/adguardhome/work
+      - ${SSD_ROOT}/adguard/conf:/opt/adguardhome/conf
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3001/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - mediaos
+    restart: unless-stopped
+
+  # AIOStreams (github.com/Viren070/AIOStreams) - one Stremio addon that merges addons + debrid (TorBox).
+  # Open http://localhost:3200/configure, add your TorBox key, then install the manifest into Stremio.
+  # SECRET_KEY must be 64 hex chars (install.ps1 makes it). BASE_URL must be what Stremio can reach:
+  # localhost works on this PC; for a phone / TV set AIOSTREAMS_BASE_URL to https://your-host and put it behind a proxy.
+  aiostreams:
+    image: ghcr.io/viren070/aiostreams:latest
+    container_name: AIOStreams
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - SECRET_KEY=${AIOSTREAMS_SECRET_KEY}
+      - BASE_URL=${AIOSTREAMS_BASE_URL:-http://localhost:3200}
+      - PORT=3200   # default 3000 would collide with Homarr inside the shared namespace
+    volumes:
+      - ${SSD_ROOT}/aiostreams:/app/data
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # HolyArrs (github.com/HolyArrs/HolyArrs) - BETA single app that replaces Sonarr/Radarr/Lidarr/Bazarr/Prowlarr/Seerr.
+  # Runs beside them as a trial. Libraries + downloads are mounted READ-ONLY so it cannot fight the real *arrs;
+  # change :ro to :rw only when you decide to switch over. Connect: Jellyfin http://jellyfin:8096,
+  # qBittorrent http://gluetun:8080.
+  holyarrs:
+    image: holyarrs/holyarrs:latest
+    container_name: HolyArrs
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+    volumes:
+      - ${SSD_ROOT}/holyarrs:/config
+      - ${MOVIES_PATH}:/movies:ro
+      - ${TV_PATH}:/tv:ro
+      - ${MUSIC_PATH}:/music:ro
+      - ${DOWNLOADS_PATH}:/downloads:ro
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Hound (github.com/Hound-Media-Server/hound) - media server + tracker that can stream from P2P / debrid.
+  # Needs a TMDB key (TMDB_API_KEY in .env). Its Postgres runs in the same tunnel namespace (no other route out).
+  # Your Movies / TV Shows are NOT attached: Hound's docs say to read them first. To attach, add
+  #   - ${MOVIES_PATH}:/app/External Library/Movies:ro
+  #   - ${TV_PATH}:/app/External Library/TV Shows:ro
+  # Its downloads land in ${MEDIA_ROOT}/Hound Data/downloads.
+  hound-postgres:
+    image: postgres:18
+    container_name: hound-postgres
+    logging: *logging
+    environment:
+      - POSTGRES_DB=hound_db
+      - POSTGRES_USER=hound
+      - POSTGRES_PASSWORD=${HOUND_DB_PASSWORD:-hound-local-db}
+    volumes:
+      - ${SSD_ROOT}/hound/postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hound -d hound_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  hound:
+    image: houndmediaserver/hound:latest
+    container_name: Hound
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - POSTGRES_DB=hound_db
+      - POSTGRES_USER=hound
+      - POSTGRES_PASSWORD=${HOUND_DB_PASSWORD:-hound-local-db}
+      - HOUND_SECRET=${HOUND_SECRET:-change-me-run-install-to-generate}
+      - TMDB_API_KEY=${TMDB_API_KEY:-}
+    volumes:
+      - "${MEDIA_ROOT}/Hound Data:/app/Hound Data"
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      hound-postgres:
+        condition: service_healthy
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # MediaStorm (github.com/godver3/mediastorm) - self-hosted streaming platform (Usenet / debrid / Jellyfin / Live TV)
+  # with its own iOS / Android / tvOS apps and a web player at /watch. Runs inside the tunnel like everything else.
+  # First run: http://localhost:7777/admin, sign in admin / admin (it forces a new password), then Settings > Metadata
+  # = TMDB key, and add a content path (TorBox key under debrid, a Jellyfin library at http://jellyfin:8096, ...).
+  # Its Postgres listens on 5433, NOT 5432: Hound's Postgres already uses 5432 in the shared Gluetun namespace.
+  # The DB lives in a named volume (Postgres on a Windows bind mount can fail on permissions); back it up with
+  # MediaStorm > Admin > Backups. Port 7777 is published on this PC only unless MEDIASTORM_BIND=0.0.0.0 in .env.
+  mediastorm-postgres:
+    image: postgres:16-alpine
+    container_name: mediastorm-postgres
+    command: ["postgres", "-p", "5433"]
+    logging: *logging
+    environment:
+      - PGPORT=5433
+      - POSTGRES_DB=mediastorm
+      - POSTGRES_USER=mediastorm
+      - POSTGRES_PASSWORD=${MEDIASTORM_DB_PASSWORD:-mediastorm-local-db}
+    volumes:
+      - mediastorm_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mediastorm -d mediastorm -p 5433"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  mediastorm:
+    image: godver3/mediastorm:latest
+    container_name: MediaStorm
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - DATABASE_URL=postgres://mediastorm:${MEDIASTORM_DB_PASSWORD:-mediastorm-local-db}@127.0.0.1:5433/mediastorm?sslmode=disable
+    volumes:
+      # settings.json, stream metadata, recordings and backups (upstream mounts this at /root/cache)
+      - ${SSD_ROOT}/mediastorm/cache:/root/cache
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "http://localhost:7777/health"]   # upstream's own check
+      interval: 30s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+    # Leave time for the synchronous shutdown notification + its 30 s graceful cleanup before SIGKILL (upstream value).
+    stop_grace_period: 45s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      mediastorm-postgres:
+        condition: service_healthy
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # crate (github.com/MattLarritt/cratemusic) - music library + OpenSubsonic server + recommender.
+  # Built from GitHub on first up (a few minutes; needs git + internet). Overlaps Lidarr, so acquisition is OFF:
+  # leave CRATE_PROWLARR_* / CRATE_QBIT_* empty or Lidarr and crate will both grab the same albums.
+  # Music library is read-write (crate moves deletes to a trash dir); its import folder is a separate tree on purpose.
+  # Subsonic clients: http://<pc>:8180 - set CRATE_BIND=0.0.0.0 in .env to allow phones on the LAN.
+  crate:
+    build:
+      context: https://github.com/MattLarritt/cratemusic.git#master
+    image: crate:local
+    container_name: Crate
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - CRATE_DB=/data/crate.db
+      - CRATE_PORT=8181
+      - CRATE_COOKIE_INSECURE=1
+      - CRATE_BOOTSTRAP_USER=${STACK_USERNAME:-admin}
+      - CRATE_BOOTSTRAP_PASSWORD=${STACK_PASSWORD:-}
+      - CRATE_LASTFM_KEY=${CRATE_LASTFM_KEY:-}
+      - ACOUSTID_API_KEY=${ACOUSTID_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - CRATE_PROWLARR_URL=${CRATE_PROWLARR_URL:-}
+      - CRATE_PROWLARR_KEY=${PROWLARR_API_KEY:-}
+      - CRATE_QBIT_URL=${CRATE_QBIT_URL:-}
+      - CRATE_QBIT_USER=${QBIT_USERNAME:-}
+      - CRATE_QBIT_PASSWORD=${QBIT_PASSWORD:-}
+    volumes:
+      - ${SSD_ROOT}/crate:/data
+      - ${MUSIC_PATH}:/music
+      - ${DOWNLOADS_PATH}/crate-incoming:/downloads
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8181/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # MusicGrabber (gitlab.com/g33kphr33k/musicgrabber) - the "one song, not a commitment" tool: search YouTube / SoundCloud /
+  # Monochrome (Tidal lossless) and more, tap a result, and it lands in the music library as a tagged file
+  # (MUSIC_PATH/Singles/Artist/Title). Also watched playlists + artists, bulk import and album mode. It is not a Lidarr
+  # replacement: Lidarr keeps handling whole albums / discographies.
+  # Its default port 8080 is qBittorrent's inside this shared namespace, so LISTEN_PORT moves it to 38274 (its own docs say
+  # to publish the port on the VPN container, not on MusicGrabber - that is the gluetun ports entry).
+  # Settings (Jellyfin / Lidarr rescan, notifications, YouTube cookies, audio format) are set in its Settings tab, NOT here:
+  # MusicGrabber treats any variable present in the container environment - even an empty one - as locked in the UI.
+  # In Settings use Jellyfin http://jellyfin:8096 + your JELLYFIN_API_KEY, Lidarr http://lidarr:8686 + your LIDARR_API_KEY.
+  # YouTube sometimes blocks VPN exit IPs: if downloads fail with 403 / "not a bot", upload cookies in Settings > YouTube.
+  musicgrabber:
+    image: g33kphr33k/musicgrabber:latest
+    container_name: MusicGrabber
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    shm_size: "2gb"   # headless Chromium for Spotify playlists over ~100 tracks
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - LISTEN_PORT=38274
+    volumes:
+      - ${SSD_ROOT}/musicgrabber:/data
+      - ${MUSIC_PATH}:/music
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:38274/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s   # it checks for a newer yt-dlp at boot (up to 45 s)
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Pinchflat (github.com/kieraneglin/pinchflat) - subscribes to YouTube channels / playlists and downloads
+  # them with yt-dlp to plain files that Jellyfin reads (Jellyfin mounts the same folder at /data/youtube).
+  # One container, no database server. Runs inside the tunnel like everything else. YouTube sometimes
+  # blocks VPN exit IPs ("confirm you're not a bot"): then add your cookies in Pinchflat (Settings) or restart
+  # the tunnel for a new exit IP.
+  # In Jellyfin add a "Shows" (or Mixed) library at /data/youtube. In Pinchflat use the Jellyfin media profile
+  # preset and set the output path template per source.
+  pinchflat:
+    image: ghcr.io/kieraneglin/pinchflat:latest
+    container_name: Pinchflat
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+    volumes:
+      - ${SSD_ROOT}/pinchflat:/config
+      - ${YOUTUBE_PATH}:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8945' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Tube Archivist (github.com/tubearchivist/tubearchivist) - YouTube archive with its own player + search.
+  # OPT-IN (profile "tubearchivist"): needs Elasticsearch + Redis, ~2-4 GB RAM. Not started by default:
+  #   docker compose -p mediaos -f docker-compose.yml --profile tubearchivist up -d
+  # It keeps its own file layout, so it uses its own folder (MEDIA_ROOT/YouTube-Archive), not Jellyfin's YouTube
+  # library; Jellyfin only sees it through the official plugin (github.com/tubearchivist/tubearchivist-jf-plugin).
+  # Login = STACK_USERNAME / STACK_PASSWORD. Elasticsearch + Redis share the tunnel namespace and have no
+  # published port. Docker Desktop (WSL2) needs once:  wsl -d docker-desktop sysctl -w vm.max_map_count=262144
+  tubearchivist:
+    profiles: ["tubearchivist"]
+    image: bbilly1/tubearchivist:latest
+    container_name: TubeArchivist
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - ES_URL=http://ta-es:9200
+      - REDIS_CON=redis://ta-redis:6379
+      - TA_HOST=http://localhost:8946
+      - TA_PORT=8946            # nginx; default 8000 is Gluetun's control server
+      - TA_BACKEND_PORT=8947    # default 8080 is qBittorrent
+      - TA_USERNAME=${STACK_USERNAME}
+      - TA_PASSWORD=${STACK_PASSWORD}
+      - ELASTIC_PASSWORD=${STACK_PASSWORD}
+    volumes:
+      - ${MEDIA_ROOT}/YouTube-Archive:/youtube
+      - ta_cache:/cache
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8946/api/health/"]
+      interval: 2m
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      ta-es:
+        condition: service_started
+      ta-redis:
+        condition: service_started
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  ta-redis:
+    profiles: ["tubearchivist"]
+    image: redis:8-alpine
+    container_name: TA-Redis
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    volumes:
+      - ta_redis:/data
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  ta-es:
+    profiles: ["tubearchivist"]
+    image: bbilly1/tubearchivist-es:latest
+    container_name: TA-ES
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - ELASTIC_PASSWORD=${STACK_PASSWORD}
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+      - xpack.security.enabled=true
+      - discovery.type=single-node
+      - path.repo=/usr/share/elasticsearch/data/snapshot
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - ta_es:/usr/share/elasticsearch/data
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+
+  # Posterizarr (github.com/fscorrupt/posterizarr) - makes textless posters / title cards / backgrounds for the
+  # Jellyfin libraries and uploads them. Inside the tunnel, so Jellyfin is http://localhost:8096 from its own
+  # point of view. Its UI listens on 8100 here (APP_PORT) because Gluetun's own control server already uses 8000.
+  # First run: http://localhost:8100 > Config: Jellyfin URL http://localhost:8096 + your Jellyfin API key
+  # (JELLYFIN_API_KEY in .env), TMDB + Fanart keys. RUN_TIME=disabled = you schedule it in its web UI.
+  posterizarr:
+    image: ghcr.io/fscorrupt/posterizarr:latest
+    container_name: posterizarr
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - TERM=xterm
+      - RUN_TIME=disabled
+      - APP_PORT=8100
+    volumes:
+      - ${SSD_ROOT}/posterizarr:/config
+      - ${SSD_ROOT}/posterizarr/assets:/assets
+      - ${SSD_ROOT}/posterizarr/assetsbackup:/assetsbackup
+      - ${SSD_ROOT}/posterizarr/manualassets:/manualassets
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Dispatcharr (github.com/Dispatcharr/Dispatcharr) - IPTV manager: your M3U / Xtream playlists + EPG in one
+  # place, channel groups, failover, and it re-serves them as M3U / XMLTV / HDHomeRun for Jellyfin Live TV.
+  # OUTSIDE the VPN on purpose: many IPTV providers block VPN exit IPs. Add your playlist in its UI, then run
+  # Install-MediaOS.ps1 -Only IPTV to add it to Jellyfin. Set DISPATCHARR_BIND=0.0.0.0 in .env to let TVs on the LAN use it
+  # directly. All-in-one image (Postgres + Redis inside), so its data is a NAMED volume (Postgres does not
+  # run on a Windows bind mount).
+  dispatcharr:
+    image: ghcr.io/dispatcharr/dispatcharr:latest
+    container_name: dispatcharr
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - DISPATCHARR_ENV=aio
+      - REDIS_HOST=localhost
+      - CELERY_BROKER_URL=redis://localhost:6379/0
+      - DISPATCHARR_LOG_LEVEL=info
+    ports:
+      - "${DISPATCHARR_BIND:-${ADMIN_BIND:-127.0.0.1}}:9191:9191"
+    volumes:
+      - dispatcharr_data:/data
+    networks:
+      - mediaos
+    restart: unless-stopped
+
+  # Recyclarr (github.com/recyclarr/recyclarr) - syncs TRaSH Guides custom formats + quality profiles into Sonarr and
+  # Radarr every day (no web UI). Pinned to v7 on purpose: config\recyclarr.yml uses v7 "include: template" names and
+  # v8 removed the official include templates. It ADDS profiles (HD Bluray + WEB, WEB-1080p) and never syncs quality
+  # sizes, so your Radarr 3 GB cap and the "MediaOS 720-1080" profile stay as they are. Pick a new profile per
+  # movie / show, or in Seerr's request settings. Config: SSD_ROOT\recyclarr\recyclarr.yml (made by the installer).
+  recyclarr:
+    image: ghcr.io/recyclarr/recyclarr:7
+    container_name: Recyclarr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - CRON_SCHEDULE=@daily
+      - RECYCLARR_CREATE_CONFIG=false
+      - SONARR_API_KEY=${SONARR_API_KEY:-}
+      - RADARR_API_KEY=${RADARR_API_KEY:-}
+    volumes:
+      - ${SSD_ROOT}/recyclarr:/config
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Unpackerr (github.com/Unpackerr/unpackerr) - extracts rar / zip releases that Sonarr / Radarr / Lidarr are waiting
+  # on, so qBittorrent downloads import instead of sitting in the queue. The original archive stays for seeding.
+  unpackerr:
+    image: golift/unpackerr:latest
+    container_name: Unpackerr
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - UN_SONARR_0_URL=http://sonarr:8989
+      - UN_SONARR_0_API_KEY=${SONARR_API_KEY:-}
+      - UN_SONARR_0_PATHS_0=/data/Downloads
+      - UN_RADARR_0_URL=http://radarr:7878
+      - UN_RADARR_0_API_KEY=${RADARR_API_KEY:-}
+      - UN_RADARR_0_PATHS_0=/data/Downloads
+      - UN_LIDARR_0_URL=http://lidarr:8686
+      - UN_LIDARR_0_API_KEY=${LIDARR_API_KEY:-}
+      - UN_LIDARR_0_PATHS_0=/data/Downloads
+    volumes:
+      - ${MEDIA_ROOT}:/data
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Audiobookshelf (audiobookshelf.org) - audiobook + podcast server with proper phone apps (Jellyfin is weak at both).
+  # Port 13380 (13378 is Silo's). Libraries /audiobooks and /podcasts are added by the installer. Phone apps on the LAN
+  # need ABS_BIND=0.0.0.0 in .env.
+  audiobookshelf:
+    image: ghcr.io/advplyr/audiobookshelf:latest
+    container_name: Audiobookshelf
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - PORT=13380
+    volumes:
+      - ${AUDIOBOOKS_PATH}:/audiobooks
+      - ${PODCASTS_PATH}:/podcasts
+      - ${SSD_ROOT}/audiobookshelf/config:/config
+      - ${SSD_ROOT}/audiobookshelf/metadata:/metadata
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:13380/healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Uptime Kuma (github.com/louislam/uptime-kuma) - uptime monitor + alerts (Discord, Telegram, email...). Inside the
+  # tunnel it watches every app at http://localhost:<port>. First visit http://localhost:3011 creates the admin login.
+  uptime-kuma:
+    image: louislam/uptime-kuma:2
+    container_name: UptimeKuma
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - UPTIME_KUMA_PORT=3011
+    volumes:
+      - uptime_kuma_data:/app/data
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Jellystat (github.com/CyferShepard/Jellystat) - watch history + stats for Jellyfin. OUTSIDE the tunnel because its
+  # web port (3000) is fixed and collides with Homarr's inside it; it only talks to Jellyfin on this PC (the "jellyfin"
+  # alias on the mediaos network). First visit http://localhost:3010: create a login, then Jellyfin URL
+  # http://jellyfin:8096 + your Jellyfin API key (JELLYFIN_API_KEY in .env). Own Postgres, data in named volumes.
+  jellystat-db:
+    image: postgres:16-alpine
+    container_name: jellystat-db
+    logging: *logging
+    environment:
+      - POSTGRES_DB=jfstat
+      - POSTGRES_USER=jellystat
+      - POSTGRES_PASSWORD=${JELLYSTAT_DB_PASSWORD:-jellystat-local-db}
+    volumes:
+      - jellystat_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jellystat -d jfstat"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - mediaos
+    restart: unless-stopped
+
+  jellystat:
+    image: cyfershepard/jellystat:latest
+    container_name: jellystat
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - TZ=${TZ}
+      - POSTGRES_USER=jellystat
+      - POSTGRES_PASSWORD=${JELLYSTAT_DB_PASSWORD:-jellystat-local-db}
+      - POSTGRES_IP=jellystat-db
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=jfstat
+      - JWT_SECRET=${JELLYSTAT_JWT_SECRET:-mediaos-jellystat-local-jwt}
+    ports:
+      - "${ADMIN_BIND:-127.0.0.1}:3010:3000"
+    volumes:
+      - jellystat_backup:/app/backend/backup-data
+    networks:
+      - mediaos
+    depends_on:
+      jellystat-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Arcane (github.com/getarcaneapp/arcane) - a second Docker web UI (containers, images, volumes, projects).
+  # Dockhand does the same job; run either or both. It holds the Docker socket, so it is bound to this PC only.
+  # v3 setting names start with ARCANE_ (older guides are wrong). First visit: http://localhost:3552 creates
+  # the admin login. ARCANE_ENCRYPTION_KEY is generated by the installer - back it up with .env.
+  arcane:
+    image: ghcr.io/getarcaneapp/manager:v3.1.0
+    container_name: arcane
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - ARCANE_APP_URL=http://localhost:3552
+      - ARCANE_ENCRYPTION_KEY=${ARCANE_ENCRYPTION_KEY}
+      - ENCRYPTION_KEY=${ARCANE_ENCRYPTION_KEY}
+      - ARCANE_ANALYTICS_ENABLED=false
+    ports:
+      - "127.0.0.1:3552:3552"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${SSD_ROOT}/arcane:/app/data
+    networks:
+      - mediaos
+    restart: unless-stopped
+
+networks:
+  mediaos:
+    name: mediaos
+    driver: bridge
+
+volumes:
+  dispatcharr_data:
+  jellystat_pg:
+  jellystat_backup:
+  uptime_kuma_data:
+  mediastorm_pg:
+  ta_cache:
+  ta_redis:
+  ta_es:
